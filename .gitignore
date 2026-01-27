@@ -1,0 +1,25 @@
+# Build artifacts
+/build/
+/.pio/
+cmake-build-*/
+
+# ESP-IDF generated files
+/sdkconfig
+/sdkconfig.old
+/dependencies.lock
+/managed_components/
+
+# Logs
+*.log
+
+# IDE/editor artifacts
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Python virtual environments
+venv/
+.venv/
+
