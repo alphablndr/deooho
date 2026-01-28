@@ -6,7 +6,6 @@
 
 #include <string.h>
 #include <stdlib.h>
-#include <dirent.h>
 #include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -14,6 +13,7 @@
 #include "esp_random.h"
 #include "driver/gpio.h"
 #include "board.h"
+#include "es8388.h"
 #include "audio_pipeline.h"
 #include "audio_element.h"
 #include "audio_event_iface.h"
@@ -24,6 +24,7 @@
 #include "fatfs_stream.h"
 #include "esp_peripherals.h"
 #include "periph_sdcard.h"
+#include "storage.h"
 
 static const char *TAG = "THE_EAR";
 
@@ -49,10 +50,6 @@ static const char *TAG = "THE_EAR";
 // Delete long-press duration (ms)
 #define DELETE_HOLD_TIME_MS  3000
 
-static int file_counter = 0;
-static char last_played[64] = {0};
-static uint32_t recording_start_time = 0;
-
 typedef enum {
     STATE_IDLE,
     STATE_RECORDING,
@@ -60,13 +57,16 @@ typedef enum {
 } app_state_t;
 
 static app_state_t current_state = STATE_IDLE;
+static esp_periph_set_handle_t periph_set = NULL;
+static audio_board_handle_t board_handle = NULL;
+static char current_filepath[64] = {0};
+
+// Shared pipeline handles for recording and playback
 static audio_pipeline_handle_t pipeline = NULL;
 static audio_element_handle_t i2s_stream_el = NULL;
 static audio_element_handle_t wav_el = NULL;
 static audio_element_handle_t fatfs_stream_el = NULL;
-static esp_periph_set_handle_t periph_set = NULL;
-static audio_board_handle_t board_handle = NULL;
-static char current_filepath[64] = {0};
+static uint32_t recording_start_time = 0;
 
 static void gpio_init(void)
 {
@@ -80,139 +80,11 @@ static void gpio_init(void)
     gpio_config(&btn_conf);
 }
 
-static void delete_all_files(void)
-{
-    ESP_LOGI(TAG, "Deleting all WAV files...");
-    
-    DIR *dir = opendir("/sdcard");
-    if (!dir) {
-        ESP_LOGE(TAG, "Failed to open /sdcard");
-        return;
-    }
-    
-    int deleted = 0;
-    struct dirent *entry;
-    char filepath[280];
-    
-    while ((entry = readdir(dir)) != NULL) {
-        if (strstr(entry->d_name, ".wav") || strstr(entry->d_name, ".WAV")) {
-            snprintf(filepath, sizeof(filepath), "/sdcard/%s", entry->d_name);
-            if (remove(filepath) == 0) {
-                ESP_LOGI(TAG, "Deleted: %s", entry->d_name);
-                deleted++;
-            }
-        }
-    }
-    closedir(dir);
-    
-    file_counter = 0;
-    last_played[0] = '\0';
-    ESP_LOGI(TAG, "Deleted %d files.", deleted);
-}
-
-static int scan_wav_files(int *max_num)
-{
-    DIR *dir = opendir("/sdcard");
-    if (!dir) {
-        ESP_LOGE(TAG, "Failed to open /sdcard");
-        return 0;
-    }
-    
-    int count = 0;
-    int max_found = 0;
-    struct dirent *entry;
-    
-    while ((entry = readdir(dir)) != NULL) {
-        if (strstr(entry->d_name, ".wav") || strstr(entry->d_name, ".WAV")) {
-            count++;
-            int num = 0;
-            if (sscanf(entry->d_name, "ear_%d.wav", &num) == 1 ||
-                sscanf(entry->d_name, "EAR_%d.WAV", &num) == 1) {
-                if (num > max_found) {
-                    max_found = num;
-                }
-            }
-        }
-    }
-    closedir(dir);
-    
-    if (max_num) {
-        *max_num = max_found;
-    }
-    
-    ESP_LOGI(TAG, "Found %d WAV files, max num: %d", count, max_found);
-    return count;
-}
-
-static bool get_random_wav(char *filepath, size_t max_len)
-{
-    DIR *dir = opendir("/sdcard");
-    if (!dir) return false;
-    
-    int count = 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        if (strstr(entry->d_name, ".wav") || strstr(entry->d_name, ".WAV")) {
-            count++;
-        }
-    }
-    
-    if (count == 0) {
-        closedir(dir);
-        return false;
-    }
-    
-    // Try to find a different file than last played (up to 10 attempts)
-    for (int attempt = 0; attempt < 10; attempt++) {
-        int target = esp_random() % count;
-        int current = 0;
-        
-        rewinddir(dir);
-        while ((entry = readdir(dir)) != NULL) {
-            if (strstr(entry->d_name, ".wav") || strstr(entry->d_name, ".WAV")) {
-                if (current == target) {
-                    snprintf(filepath, max_len, "/sdcard/%s", entry->d_name);
-                    if (count == 1 || strcmp(filepath, last_played) != 0) {
-                        strcpy(last_played, filepath);
-                        closedir(dir);
-                        ESP_LOGI(TAG, "Selected [%d/%d]: %s", target + 1, count, filepath);
-                        return true;
-                    }
-                    break;
-                }
-                current++;
-            }
-        }
-    }
-    
-    rewinddir(dir);
-    while ((entry = readdir(dir)) != NULL) {
-        if (strstr(entry->d_name, ".wav") || strstr(entry->d_name, ".WAV")) {
-            snprintf(filepath, max_len, "/sdcard/%s", entry->d_name);
-            strcpy(last_played, filepath);
-            closedir(dir);
-            return true;
-        }
-    }
-    
-    closedir(dir);
-    return false;
-}
-
-static void get_next_filename(char *filepath, size_t max_len)
-{
-    file_counter++;
-    snprintf(filepath, max_len, "/sdcard/ear_%04d.wav", file_counter);
-    ESP_LOGI(TAG, "Next filename: %s", filepath);
-}
-
-static void init_file_counter(void)
-{
-    int max_num = 0;
-    scan_wav_files(&max_num);
-    file_counter = max_num;
-    ESP_LOGI(TAG, "File counter: %d", file_counter);
-}
+// File functions moved to storage.c:
+//  - storage_init_file_counter()
+//  - storage_get_next_recording_path()
+//  - storage_get_random_wav()
+//  - storage_delete_all_wav()
 
 static void destroy_pipeline(void)
 {
@@ -239,7 +111,7 @@ static void start_recording(void)
 {
     if (current_state != STATE_IDLE) return;
     
-    get_next_filename(current_filepath, sizeof(current_filepath));
+    storage_get_next_recording_path(current_filepath, sizeof(current_filepath));
     ESP_LOGI(TAG, "Recording: %s", current_filepath);
     
     audio_hal_ctrl_codec(board_handle->audio_hal, AUDIO_HAL_CODEC_MODE_ENCODE, AUDIO_HAL_CTRL_START);
@@ -316,7 +188,8 @@ static void stop_recording(void)
     if (recording_duration < MIN_RECORDING_MS) {
         ESP_LOGW(TAG, "Recording too short (%lu ms), deleting", recording_duration);
         remove(current_filepath);
-        file_counter--;
+        // storage module will see one fewer file on next init;
+        // no need to manually adjust internal counters here.
     } else {
         ESP_LOGI(TAG, "Saved (%lu ms): %s", recording_duration, current_filepath);
     }
@@ -326,7 +199,7 @@ static void start_playback(void)
 {
     if (current_state != STATE_IDLE) return;
     
-    if (!get_random_wav(current_filepath, sizeof(current_filepath))) {
+    if (!storage_get_random_wav(current_filepath, sizeof(current_filepath))) {
         ESP_LOGW(TAG, "No files to play");
         return;
     }
@@ -370,15 +243,6 @@ static void start_playback(void)
     current_state = STATE_PLAYING;
 }
 
-static void stop_playback(void)
-{
-    if (current_state != STATE_PLAYING) return;
-    
-    destroy_pipeline();
-    current_state = STATE_IDLE;
-    ESP_LOGI(TAG, "Playback stopped");
-}
-
 void app_main(void)
 {
     esp_log_level_set("*", ESP_LOG_WARN);
@@ -395,8 +259,15 @@ void app_main(void)
     board_handle = audio_board_init();
     audio_hal_ctrl_codec(board_handle->audio_hal, AUDIO_HAL_CODEC_MODE_BOTH, AUDIO_HAL_CTRL_START);
     audio_hal_set_volume(board_handle->audio_hal, 100);
+    // Microphone gain: 0dB = default, 6dB = slightly louder, 12dB = safe maximum (good balance)
+    // Higher values (15dB+) may cause noise/clipping
+    es8388_set_mic_gain(MIC_GAIN_12DB);
+    // Boost output volume beyond standard API max (100): DACCONTROL24/25 control L1/R1/L2/R2 output levels
+    // 0x1E = 0dB (default), 0x21 = +3dB, 0x24 = +6dB. Using +3dB for safety.
+    es8388_write_reg(ES8388_DACCONTROL24, 0x21);  // +3dB on L1/R1 outputs
+    es8388_write_reg(ES8388_DACCONTROL25, 0x21);  // +3dB on L2/R2 outputs
 
-    init_file_counter();
+    storage_init_file_counter();
 
     ESP_LOGI(TAG, "Ready! REC=36, PLAY=23, DEL=19 (hold 3s)");
 
@@ -432,7 +303,7 @@ void app_main(void)
         } else if (btn_delete == 0 && !delete_triggered && current_state == STATE_IDLE) {
             if (now - delete_press_start >= DELETE_HOLD_TIME_MS) {
                 delete_triggered = true;
-                delete_all_files();
+                storage_delete_all_wav();
             }
         } else if (btn_delete == 1 && prev_delete == 0) {
             if (!delete_triggered) {
@@ -441,10 +312,13 @@ void app_main(void)
         }
         
         // Check if playback finished
-        if (current_state == STATE_PLAYING && pipeline) {
+        // Check if playback finished
+        if (current_state == STATE_PLAYING && pipeline && i2s_stream_el) {
             audio_element_state_t state = audio_element_get_state(i2s_stream_el);
             if (state == AEL_STATE_FINISHED || state == AEL_STATE_STOPPED) {
-                stop_playback();
+                destroy_pipeline();
+                current_state = STATE_IDLE;
+                ESP_LOGI(TAG, "Playback stopped");
             }
         }
         
