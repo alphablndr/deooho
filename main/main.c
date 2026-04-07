@@ -9,8 +9,10 @@
 #include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_err.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_task_wdt.h"
 #include "driver/gpio.h"
 #include "board.h"
 #include "es8388.h"
@@ -24,31 +26,10 @@
 #include "fatfs_stream.h"
 #include "esp_peripherals.h"
 #include "periph_sdcard.h"
+#include "app_config.h"
 #include "storage.h"
 
 static const char *TAG = "THE_EAR";
-
-// Hardware pins
-#define BTN_RECORD      GPIO_NUM_36
-#define BTN_PLAY        GPIO_NUM_23
-#define BTN_DELETE      GPIO_NUM_19
-
-// Audio settings
-// Target recording format. We explicitly configure both the codec (I2S clock)
-// and the I2S stream to use these values, so that:
-//  - ADC/DAC on the codec
-//  - I2S peripheral
-//  - WAV encoder/header
-// все работают в одном формате.
-#define SAMPLE_RATE     16000
-#define BITS            16
-#define CHANNELS        2
-
-// Minimum recording duration (ms)
-#define MIN_RECORDING_MS  1000
-
-// Delete long-press duration (ms)
-#define DELETE_HOLD_TIME_MS  3000
 
 typedef enum {
     STATE_IDLE,
@@ -59,7 +40,7 @@ typedef enum {
 static app_state_t current_state = STATE_IDLE;
 static esp_periph_set_handle_t periph_set = NULL;
 static audio_board_handle_t board_handle = NULL;
-static char current_filepath[64] = {0};
+static char current_filepath[APP_MAX_FILEPATH_LEN] = {0};
 
 // Shared pipeline handles for recording and playback
 static audio_pipeline_handle_t pipeline = NULL;
@@ -68,10 +49,28 @@ static audio_element_handle_t wav_el = NULL;
 static audio_element_handle_t fatfs_stream_el = NULL;
 static uint32_t recording_start_time = 0;
 
+static bool register_pipeline_element(audio_pipeline_handle_t pipeline_handle,
+                                      audio_element_handle_t element,
+                                      const char *name)
+{
+    if (!element) {
+        ESP_LOGE(TAG, "Failed to init %s element", name);
+        return false;
+    }
+
+    esp_err_t err = audio_pipeline_register(pipeline_handle, element, name);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register %s element: %s", name, esp_err_to_name(err));
+        return false;
+    }
+
+    return true;
+}
+
 static void gpio_init(void)
 {
     gpio_config_t btn_conf = {
-        .pin_bit_mask = (1ULL << BTN_RECORD) | (1ULL << BTN_PLAY) | (1ULL << BTN_DELETE),
+        .pin_bit_mask = (1ULL << APP_BTN_RECORD_GPIO) | (1ULL << APP_BTN_PLAY_GPIO) | (1ULL << APP_BTN_DELETE_GPIO),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -125,10 +124,9 @@ static void start_recording(void)
 
     i2s_stream_cfg_t i2s_cfg = I2S_STREAM_CFG_DEFAULT();
     i2s_cfg.type = AUDIO_STREAM_READER;
-    // Use standard stereo layout; codec and I2S are both configured for the same
-    // sample rate / bits / channels via SAMPLE_RATE/BITS/CHANNELS.
+    // Use one shared audio format across codec, I2S and WAV metadata.
     i2s_stream_set_channel_type(&i2s_cfg, I2S_CHANNEL_TYPE_RIGHT_LEFT);
-    i2s_cfg.std_cfg.clk_cfg.sample_rate_hz = SAMPLE_RATE;
+    i2s_cfg.std_cfg.clk_cfg.sample_rate_hz = APP_SAMPLE_RATE;
     i2s_stream_el = i2s_stream_init(&i2s_cfg);
 
     wav_encoder_cfg_t wav_cfg = DEFAULT_WAV_ENCODER_CONFIG();
@@ -138,24 +136,37 @@ static void start_recording(void)
     fatfs_cfg.type = AUDIO_STREAM_WRITER;
     fatfs_stream_el = fatfs_stream_init(&fatfs_cfg);
 
-    audio_pipeline_register(pipeline, i2s_stream_el, "i2s");
-    audio_pipeline_register(pipeline, wav_el, "wav");
-    audio_pipeline_register(pipeline, fatfs_stream_el, "file");
+    if (!register_pipeline_element(pipeline, i2s_stream_el, "i2s") ||
+        !register_pipeline_element(pipeline, wav_el, "wav") ||
+        !register_pipeline_element(pipeline, fatfs_stream_el, "file")) {
+        destroy_pipeline();
+        return;
+    }
 
     const char *link[] = {"i2s", "wav", "file"};
-    audio_pipeline_link(pipeline, link, 3);
+    esp_err_t err = audio_pipeline_link(pipeline, link, 3);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to link recording pipeline: %s", esp_err_to_name(err));
+        destroy_pipeline();
+        return;
+    }
 
     audio_element_info_t info = {0};
-    info.sample_rates = SAMPLE_RATE;
-    info.bits = BITS;
-    info.channels = CHANNELS;
+    info.sample_rates = APP_SAMPLE_RATE;
+    info.bits = APP_BITS_PER_SAMPLE;
+    info.channels = APP_CHANNEL_COUNT;
     audio_element_setinfo(wav_el, &info);
     audio_element_setinfo(fatfs_stream_el, &info);
 
     audio_element_set_uri(fatfs_stream_el, current_filepath);
 
-    audio_pipeline_run(pipeline);
-    vTaskDelay(100 / portTICK_PERIOD_MS);  // Increased startup delay
+    err = audio_pipeline_run(pipeline);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start recording pipeline: %s", esp_err_to_name(err));
+        destroy_pipeline();
+        return;
+    }
+    vTaskDelay(APP_RECORD_STARTUP_DELAY_MS / portTICK_PERIOD_MS);
     
     recording_start_time = xTaskGetTickCount() * portTICK_PERIOD_MS;
     current_state = STATE_RECORDING;
@@ -174,18 +185,18 @@ static void stop_recording(void)
     }
     
     // Wait for buffers to flush
-    vTaskDelay(200 / portTICK_PERIOD_MS);
+    vTaskDelay(APP_RECORD_FLUSH_DELAY_MS / portTICK_PERIOD_MS);
     
     // Now destroy pipeline properly
     destroy_pipeline();
     
     // Extra delay for SD card write
-    vTaskDelay(100 / portTICK_PERIOD_MS);
+    vTaskDelay(APP_RECORD_SD_SYNC_DELAY_MS / portTICK_PERIOD_MS);
     
     current_state = STATE_IDLE;
     
     // Delete file if recording was too short
-    if (recording_duration < MIN_RECORDING_MS) {
+    if (recording_duration < APP_MIN_RECORDING_MS) {
         ESP_LOGW(TAG, "Recording too short (%lu ms), deleting", recording_duration);
         remove(current_filepath);
         // storage module will see one fewer file on next init;
@@ -224,21 +235,34 @@ static void start_playback(void)
 
     i2s_stream_cfg_t i2s_cfg = I2S_STREAM_CFG_DEFAULT();
     i2s_cfg.type = AUDIO_STREAM_WRITER;
-    i2s_cfg.std_cfg.clk_cfg.sample_rate_hz = SAMPLE_RATE;
+    i2s_cfg.std_cfg.clk_cfg.sample_rate_hz = APP_SAMPLE_RATE;
     i2s_stream_set_channel_type(&i2s_cfg, I2S_CHANNEL_TYPE_RIGHT_LEFT);
     i2s_stream_el = i2s_stream_init(&i2s_cfg);
 
-    audio_pipeline_register(pipeline, fatfs_stream_el, "file");
-    audio_pipeline_register(pipeline, wav_el, "wav");
-    audio_pipeline_register(pipeline, i2s_stream_el, "i2s");
+    if (!register_pipeline_element(pipeline, fatfs_stream_el, "file") ||
+        !register_pipeline_element(pipeline, wav_el, "wav") ||
+        !register_pipeline_element(pipeline, i2s_stream_el, "i2s")) {
+        destroy_pipeline();
+        return;
+    }
 
     const char *link[] = {"file", "wav", "i2s"};
-    audio_pipeline_link(pipeline, link, 3);
+    esp_err_t err = audio_pipeline_link(pipeline, link, 3);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to link playback pipeline: %s", esp_err_to_name(err));
+        destroy_pipeline();
+        return;
+    }
 
     audio_element_set_uri(fatfs_stream_el, current_filepath);
 
-    audio_pipeline_run(pipeline);
-    vTaskDelay(50 / portTICK_PERIOD_MS);
+    err = audio_pipeline_run(pipeline);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start playback pipeline: %s", esp_err_to_name(err));
+        destroy_pipeline();
+        return;
+    }
+    vTaskDelay(APP_PLAYBACK_START_DELAY_MS / portTICK_PERIOD_MS);
     
     current_state = STATE_PLAYING;
 }
@@ -250,13 +274,32 @@ void app_main(void)
 
     ESP_LOGI(TAG, "=== THE EAR ===");
     
+    // Initialize Task Watchdog Timer for stability during long operation
+    // Timeout: 10 seconds (if main loop doesn't reset watchdog, device will reboot)
+    esp_task_wdt_config_t wdt_config = {
+        .timeout_ms = 10000,
+        .idle_core_mask = 0,
+        .trigger_panic = true
+    };
+    esp_task_wdt_init(&wdt_config);
+    esp_task_wdt_add(NULL);  // Add current task to watchdog
+    ESP_LOGI(TAG, "Watchdog timer initialized (10s timeout)");
+    
     gpio_init();
 
     esp_periph_config_t periph_cfg = DEFAULT_ESP_PERIPH_SET_CONFIG();
     periph_set = esp_periph_set_init(&periph_cfg);
+    if (!periph_set) {
+        ESP_LOGE(TAG, "Failed to initialize peripheral set");
+        return;
+    }
     audio_board_sdcard_init(periph_set, SD_MODE_1_LINE);
 
     board_handle = audio_board_init();
+    if (!board_handle) {
+        ESP_LOGE(TAG, "Failed to initialize audio board");
+        return;
+    }
     audio_hal_ctrl_codec(board_handle->audio_hal, AUDIO_HAL_CODEC_MODE_BOTH, AUDIO_HAL_CTRL_START);
     audio_hal_set_volume(board_handle->audio_hal, 100);
     // Microphone gain: 0dB = default, 6dB = slightly louder, 12dB = safe maximum (good balance)
@@ -269,7 +312,8 @@ void app_main(void)
 
     storage_init_file_counter();
 
-    ESP_LOGI(TAG, "Ready! REC=36, PLAY=23, DEL=19 (hold 3s)");
+    ESP_LOGI(TAG, "Ready! REC=%d, PLAY=%d, DEL=%d (hold %d ms)",
+             APP_BTN_RECORD_GPIO, APP_BTN_PLAY_GPIO, APP_BTN_DELETE_GPIO, APP_DELETE_HOLD_TIME_MS);
 
     bool prev_record = true;
     bool prev_play = true;
@@ -278,9 +322,9 @@ void app_main(void)
     bool delete_triggered = false;
     
     while (1) {
-        bool btn_record = gpio_get_level(BTN_RECORD);
-        bool btn_play = gpio_get_level(BTN_PLAY);
-        bool btn_delete = gpio_get_level(BTN_DELETE);
+        bool btn_record = gpio_get_level(APP_BTN_RECORD_GPIO);
+        bool btn_play = gpio_get_level(APP_BTN_PLAY_GPIO);
+        bool btn_delete = gpio_get_level(APP_BTN_DELETE_GPIO);
         uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
         
         // Record: hold to record
@@ -301,7 +345,7 @@ void app_main(void)
             delete_triggered = false;
             ESP_LOGI(TAG, "Hold DELETE for 3 seconds...");
         } else if (btn_delete == 0 && !delete_triggered && current_state == STATE_IDLE) {
-            if (now - delete_press_start >= DELETE_HOLD_TIME_MS) {
+            if (now - delete_press_start >= APP_DELETE_HOLD_TIME_MS) {
                 delete_triggered = true;
                 storage_delete_all_wav();
             }
@@ -311,7 +355,6 @@ void app_main(void)
             }
         }
         
-        // Check if playback finished
         // Check if playback finished
         if (current_state == STATE_PLAYING && pipeline && i2s_stream_el) {
             audio_element_state_t state = audio_element_get_state(i2s_stream_el);
@@ -326,6 +369,9 @@ void app_main(void)
         prev_play = btn_play;
         prev_delete = btn_delete;
         
-        vTaskDelay(50 / portTICK_PERIOD_MS);
+        // Reset watchdog timer - main loop is alive and working
+        esp_task_wdt_reset();
+        
+        vTaskDelay(APP_MAIN_LOOP_DELAY_MS / portTICK_PERIOD_MS);
     }
 }

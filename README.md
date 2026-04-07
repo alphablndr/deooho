@@ -1,15 +1,25 @@
 # THE EAR – Interactive Audio Installation
 
-Embedded audio project for ESP32-A1S Audio Kit (AC101 codec): records short voice fragments to SD card and plays them back in random order with no immediate repeats.
+Embedded audio project for an ESP32 audio board using the ESP-ADF board support package currently configured in this repository. The firmware records short voice fragments to SD card and plays them back in random order with no immediate repeats.
 
 ## Hardware
 
-- Board: ESP32-A1S Audio Kit v2.2 (AC101 codec)
+- Current repository board config: `ESP-LyraT v4.3`
+- Current codec path used by the firmware: `ES8388`
 - Storage: microSD card (FAT/FAT32), mounted as `/sdcard`
 - Buttons (GPIO):
   - Record: `GPIO36` – hold to record
   - Play: `GPIO23` – short press to play a random recording
   - Delete: `GPIO19` – long press (3 s) to delete all recordings
+
+## Current hardware truth
+
+The repository was previously documented as `ESP32-A1S + AC101`, but the checked-in firmware and config currently target the ESP-ADF `ESP-LyraT v4.3` board profile with the `ES8388` codec:
+
+- [sdkconfig.defaults](/Users/menemene/esp/the_ear/sdkconfig.defaults) enables `CONFIG_ESP_LYRAT_V4_3_BOARD=y`
+- [main/main.c](/Users/menemene/esp/the_ear/main/main.c) configures the codec through `es8388.h`
+
+If you are deploying to different hardware, update the board/profile configuration first instead of trusting older notes blindly.
 
 ## Project structure (high level)
 
@@ -74,6 +84,6 @@ This repository is being refactored step by step to look like a production-quali
   - storage (SD card and file management)
   - buttons and state machine
 - Central configuration (`app_config.h`) for pins, timing and audio format
+- One explicit hardware profile document that matches `sdkconfig`, codec driver usage and wiring
 - Better logging and error handling
 - Architecture documentation (`ARCHITECTURE.md`)
-
