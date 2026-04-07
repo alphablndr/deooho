@@ -1,89 +1,115 @@
-# THE EAR – Interactive Audio Installation
+# THE EAR
 
-Embedded audio project for an ESP32 audio board using the ESP-ADF board support package currently configured in this repository. The firmware records short voice fragments to SD card and plays them back in random order with no immediate repeats.
+Interactive embedded audio installation for ESP32. The device records short voice fragments to microSD and plays them back in random order, avoiding immediate repeats. It is designed as a small autonomous object for long-running public installation use.
 
-## Hardware
+## What it does
 
-- Current repository board config: `ESP-LyraT v4.3`
-- Current codec path used by the firmware: `ES8388`
-- Storage: microSD card (FAT/FAT32), mounted as `/sdcard`
-- Buttons (GPIO):
-  - Record: `GPIO36` – hold to record
-  - Play: `GPIO23` – short press to play a random recording
-  - Delete: `GPIO19` – long press (3 s) to delete all recordings
+- Hold `RECORD` to capture a voice fragment to `/sdcard`
+- Press `PLAY` to hear a random previous recording
+- Hold `DELETE` for 3 seconds to wipe all stored recordings
+- Skip immediate repeats when multiple recordings exist
+- Discard recordings shorter than 1 second
+- Recover from rare stalls with the ESP-IDF task watchdog
 
-## Current hardware truth
+## Current repository status
 
-The repository was previously documented as `ESP32-A1S + AC101`, but the checked-in firmware and config currently target the ESP-ADF `ESP-LyraT v4.3` board profile with the `ES8388` codec:
+This repository contains a working baseline that:
 
-- [sdkconfig.defaults](/Users/menemene/esp/the_ear/sdkconfig.defaults) enables `CONFIG_ESP_LYRAT_V4_3_BOARD=y`
-- [main/main.c](/Users/menemene/esp/the_ear/main/main.c) configures the codec through `es8388.h`
+- builds successfully with ESP-IDF + ESP-ADF
+- uses a shared app config in `main/app_config.h`
+- stores recordings as WAV files on microSD
+- has hardened pipeline startup / teardown compared to the earlier prototype
 
-If you are deploying to different hardware, update the board/profile configuration first instead of trusting older notes blindly.
+The next planned step is a careful modular split of `main/main.c`. A stable pre-refactor snapshot has been preserved in git before that work starts.
 
-## Project structure (high level)
+## Hardware profile currently checked into the repo
 
-- `main/main.c` – application entry point and all current logic (record, playback, delete, state machine)
-- `CMakeLists.txt` – project build configuration
-- `sdkconfig` / `sdkconfig.defaults` – ESP-IDF configuration
-- `managed_components/` – ESP-IDF/ADF managed components (auto-generated, not edited by hand)
+- Board profile: `ESP-LyraT v4.3`
+- Codec path used by the firmware: `ES8388`
+- Storage: microSD card mounted as `/sdcard`
+- Buttons:
+  - `GPIO36` – record while held
+  - `GPIO23` – play random recording
+  - `GPIO19` – delete all recordings after a 3 second hold
 
-## Requirements
-
-- ESP-IDF (recommended 5.x, matching version you use in other projects)
-- ESP-ADF installed and `ADF_PATH` set correctly
-- A working `get_idf` (or similar) helper that:
-  - sets `IDF_PATH`
-  - sources `export.sh`
-  - makes `idf.py` available in your shell
-
-## Building and flashing
-
-From a fresh terminal:
-
-```bash
-# 1. Setup ESP-IDF environment (your helper)
-get_idf
-
-# 2. Go to project directory
-cd ~/esp/the_ear
-
-# 3. Build, flash and open serial monitor
-idf.py -p /dev/cu.usbserial-0001 flash monitor
-```
-
-If your serial port is different, change the `-p` value accordingly (check with `ls /dev/cu.*` on macOS).
-
-## Usage
-
-- **Record**:
-  - Hold the Record button (`GPIO36`) to start recording.
-  - Recording starts immediately; minimum duration is 1 second.
-  - Releasing the button stops recording and saves a WAV file to `/sdcard` with a name like `ear_0001.wav`.
-- **Playback**:
-  - Short press Play (`GPIO23`) when idle.
-  - The device selects a random `.wav` file from `/sdcard`, avoiding immediate repeats when possible.
-- **Delete all recordings**:
-  - Hold Delete (`GPIO19`) for 3 seconds while idle.
-  - All `.wav` files on `/sdcard` are removed.
+Important: older notes described this project as `ESP32-A1S + AC101`, but the checked-in firmware and configuration currently target the ESP-ADF `ESP-LyraT v4.3` profile with `ES8388`. Treat the repo configuration as the source of truth unless and until the hardware profile is explicitly changed.
 
 ## Audio format
 
 - Sample rate: `16000 Hz`
 - Bit depth: `16-bit`
 - Channels: `stereo`
-- File format: standard WAV
+- Container: WAV (RIFF)
 
-## Future improvements (planned)
+## Project structure
 
-This repository is being refactored step by step to look like a production-quality project:
+- `main/main.c` – current application entry point, state machine, GPIO polling, pipeline lifecycle
+- `main/storage.c` / `main/storage.h` – SD scanning, filename generation, random selection, delete-all logic
+- `main/app_config.h` – central pins, timing, audio format and path-size constants
+- `sdkconfig.defaults` – board selection defaults for ESP-IDF / ESP-ADF
+- `TECHNICAL_OVERVIEW.md` – deeper architecture and lifecycle notes
+- `DEVELOPMENT_NOTES.md` – lessons learned, failure modes and recovery decisions
 
-- Split `main.c` into focused modules:
-  - audio recording
-  - audio playback
-  - storage (SD card and file management)
-  - buttons and state machine
-- Central configuration (`app_config.h`) for pins, timing and audio format
-- One explicit hardware profile document that matches `sdkconfig`, codec driver usage and wiring
-- Better logging and error handling
-- Architecture documentation (`ARCHITECTURE.md`)
+## Requirements
+
+- ESP-IDF 5.x
+- ESP-ADF installed and `ADF_PATH` exported
+- A shell helper such as `get_idf` that sets up the ESP-IDF environment and exposes `idf.py`
+
+## Build
+
+```bash
+get_idf
+cd ~/esp/the_ear
+idf.py build
+```
+
+## Flash and monitor
+
+```bash
+get_idf
+cd ~/esp/the_ear
+idf.py -p /dev/cu.usbserial-0001 flash monitor
+```
+
+Replace `/dev/cu.usbserial-0001` with your actual serial device. On macOS you can inspect available ports with `ls /dev/cu.*`.
+
+## Runtime behavior
+
+### Recording
+
+- Press and hold `RECORD`
+- Recording starts immediately
+- Releasing the button stops the pipeline and finalizes the WAV file
+- Recordings shorter than 1 second are deleted automatically
+
+### Playback
+
+- Press `PLAY` while idle
+- A random `.wav` file is selected from `/sdcard`
+- If more than one file exists, the device tries not to replay the most recently played file
+
+### Delete all
+
+- Hold `DELETE` while idle
+- After 3 seconds, all `.wav` files on `/sdcard` are removed
+
+## Documentation
+
+- [README.md](README.md) – quick start and project status
+- [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md) – architecture, state machine and pipeline flow
+- [DEVELOPMENT_NOTES.md](DEVELOPMENT_NOTES.md) – debugging history and design tradeoffs
+- [The Ooho - Technical.md](The%20Ooho%20-%20Technical.md) – project-context notes
+
+## Known limitations
+
+- The current firmware still keeps most orchestration inside `main/main.c`
+- Playback completion is still polled from the main loop rather than being fully event-driven
+- The checked-in board profile and the physical wiring should be re-verified before deploying to custom hardware
+
+## Next steps
+
+- Split `main/main.c` into smaller modules without changing behavior
+- Move toward a single explicit hardware-profile document
+- Improve event-driven playback completion handling
+- Add more explicit SD / codec error reporting for installation use

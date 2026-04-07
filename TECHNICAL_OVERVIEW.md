@@ -118,7 +118,9 @@ The storage module abstracts file operations on `/sdcard`:
     - On success, returns the full path and updates `s_last_played`.
     - If no suitable different file is found after several attempts, it falls back to the first found WAV file.
 - **Bulk delete**
-  - `storage_delete_all_wav()` iterates over `/sdcard`, removes all `.wav`/`.WAV` files, resets the file counter and the last‑played cache.
+  - `storage_delete_all_wav()` repeatedly scans `/sdcard` and deletes one matching WAV file at a time.
+  - This avoids deleting directory entries directly inside the `readdir()` iteration.
+  - After cleanup, it resets the file counter and the last-played cache.
 
 ### Recording and Playback Lifecycle
 
