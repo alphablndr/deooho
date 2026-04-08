@@ -34,6 +34,8 @@ The next planned step is a careful modular split of `main/main.c`. A stable pre-
 
 Important: older notes described this project as `ESP32-A1S + AC101`, but the checked-in firmware and configuration currently target the ESP-ADF `ESP-LyraT v4.3` profile with `ES8388`. Treat the repo configuration as the source of truth unless and until the hardware profile is explicitly changed.
 
+Current investigation note: in the local ESP-ADF version used for this project, `lyrat_v4_3` already maps I2C/I2S pins to the A1S-style wiring (`SDA=33`, `SCL=32`, `BCK=27`, `WS=25`, `DOUT=26`, `DIN=35`). The most suspicious remaining board-level default is the codec input path: `AUDIO_CODEC_DEFAULT_CONFIG()` in the ADF board definition uses `AUDIO_HAL_ADC_INPUT_LINE2`.
+
 ## Audio format
 
 - Sample rate: `16000 Hz`
@@ -106,6 +108,7 @@ Replace `/dev/cu.usbserial-0001` with your actual serial device. On macOS you ca
 - The current firmware still keeps most orchestration inside `main/main.c`
 - Playback completion is still polled from the main loop rather than being fully event-driven
 - The checked-in board profile and the physical wiring should be re-verified before deploying to custom hardware
+- Ai-Thinker ESP32-A1S noise investigation is still in progress; see `RESEARCH_LOG.md` for the current experiment matrix
 
 ## Next steps
 

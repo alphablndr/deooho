@@ -13,7 +13,6 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_task_wdt.h"
-#include "driver/gpio.h"
 #include "board.h"
 #include "es8388.h"
 #include "audio_pipeline.h"
@@ -27,6 +26,7 @@
 #include "esp_peripherals.h"
 #include "periph_sdcard.h"
 #include "app_config.h"
+#include "buttons.h"
 #include "storage.h"
 
 static const char *TAG = "THE_EAR";
@@ -67,18 +67,6 @@ static bool register_pipeline_element(audio_pipeline_handle_t pipeline_handle,
     return true;
 }
 
-static void gpio_init(void)
-{
-    gpio_config_t btn_conf = {
-        .pin_bit_mask = (1ULL << APP_BTN_RECORD_GPIO) | (1ULL << APP_BTN_PLAY_GPIO) | (1ULL << APP_BTN_DELETE_GPIO),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&btn_conf);
-}
-
 // File functions moved to storage.c:
 //  - storage_init_file_counter()
 //  - storage_get_next_recording_path()
@@ -112,8 +100,8 @@ static void start_recording(void)
     
     storage_get_next_recording_path(current_filepath, sizeof(current_filepath));
     ESP_LOGI(TAG, "Recording: %s", current_filepath);
-    
     audio_hal_ctrl_codec(board_handle->audio_hal, AUDIO_HAL_CODEC_MODE_ENCODE, AUDIO_HAL_CTRL_START);
+    vTaskDelay(APP_RECORD_CODEC_SETTLE_DELAY_MS / portTICK_PERIOD_MS);
     
     audio_pipeline_cfg_t pipeline_cfg = DEFAULT_AUDIO_PIPELINE_CONFIG();
     pipeline = audio_pipeline_init(&pipeline_cfg);
@@ -124,7 +112,6 @@ static void start_recording(void)
 
     i2s_stream_cfg_t i2s_cfg = I2S_STREAM_CFG_DEFAULT();
     i2s_cfg.type = AUDIO_STREAM_READER;
-    // Use one shared audio format across codec, I2S and WAV metadata.
     i2s_stream_set_channel_type(&i2s_cfg, I2S_CHANNEL_TYPE_RIGHT_LEFT);
     i2s_cfg.std_cfg.clk_cfg.sample_rate_hz = APP_SAMPLE_RATE;
     i2s_stream_el = i2s_stream_init(&i2s_cfg);
@@ -177,30 +164,23 @@ static void stop_recording(void)
 {
     if (current_state != STATE_RECORDING) return;
     
+    vTaskDelay(APP_RECORD_TAIL_MS / portTICK_PERIOD_MS);
+
     uint32_t recording_duration = (xTaskGetTickCount() * portTICK_PERIOD_MS) - recording_start_time;
     
-    // Stop I2S first to stop new data
     if (i2s_stream_el) {
         audio_element_stop(i2s_stream_el);
     }
     
-    // Wait for buffers to flush
     vTaskDelay(APP_RECORD_FLUSH_DELAY_MS / portTICK_PERIOD_MS);
-    
-    // Now destroy pipeline properly
     destroy_pipeline();
-    
-    // Extra delay for SD card write
     vTaskDelay(APP_RECORD_SD_SYNC_DELAY_MS / portTICK_PERIOD_MS);
     
     current_state = STATE_IDLE;
     
-    // Delete file if recording was too short
     if (recording_duration < APP_MIN_RECORDING_MS) {
         ESP_LOGW(TAG, "Recording too short (%lu ms), deleting", recording_duration);
         remove(current_filepath);
-        // storage module will see one fewer file on next init;
-        // no need to manually adjust internal counters here.
     } else {
         ESP_LOGI(TAG, "Saved (%lu ms): %s", recording_duration, current_filepath);
     }
@@ -267,6 +247,22 @@ static void start_playback(void)
     current_state = STATE_PLAYING;
 }
 
+static void warm_up_recording_path(void)
+{
+    ESP_LOGI(TAG, "Priming recording path...");
+    start_recording();
+    if (current_state != STATE_RECORDING) {
+        ESP_LOGW(TAG, "Recording path warm-up skipped");
+        return;
+    }
+
+    vTaskDelay(APP_STARTUP_RECORD_WARMUP_MS / portTICK_PERIOD_MS);
+    stop_recording();
+    remove(current_filepath);
+    current_filepath[0] = '\0';
+    ESP_LOGI(TAG, "Recording path primed");
+}
+
 void app_main(void)
 {
     esp_log_level_set("*", ESP_LOG_WARN);
@@ -285,7 +281,7 @@ void app_main(void)
     esp_task_wdt_add(NULL);  // Add current task to watchdog
     ESP_LOGI(TAG, "Watchdog timer initialized (10s timeout)");
     
-    gpio_init();
+    buttons_init();
 
     esp_periph_config_t periph_cfg = DEFAULT_ESP_PERIPH_SET_CONFIG();
     periph_set = esp_periph_set_init(&periph_cfg);
@@ -306,50 +302,51 @@ void app_main(void)
     // Higher values (15dB+) may cause noise/clipping
     es8388_set_mic_gain(MIC_GAIN_12DB);
     // Boost output volume beyond standard API max (100): DACCONTROL24/25 control L1/R1/L2/R2 output levels
-    // 0x1E = 0dB (default), 0x21 = +3dB, 0x24 = +6dB. Using +3dB for safety.
-    es8388_write_reg(ES8388_DACCONTROL24, 0x21);  // +3dB on L1/R1 outputs
-    es8388_write_reg(ES8388_DACCONTROL25, 0x21);  // +3dB on L2/R2 outputs
+    // 0x1E = 0dB (default), 0x21 = +3dB, 0x24 = +6dB. We push playback a bit harder
+    // for the exhibition, while keeping microphone gain unchanged to avoid extra clipping.
+    es8388_write_reg(ES8388_DACCONTROL24, 0x24);  // +6dB on L1/R1 outputs
+    es8388_write_reg(ES8388_DACCONTROL25, 0x24);  // +6dB on L2/R2 outputs
 
+    warm_up_recording_path();
     storage_init_file_counter();
 
     ESP_LOGI(TAG, "Ready! REC=%d, PLAY=%d, DEL=%d (hold %d ms)",
              APP_BTN_RECORD_GPIO, APP_BTN_PLAY_GPIO, APP_BTN_DELETE_GPIO, APP_DELETE_HOLD_TIME_MS);
 
-    bool prev_record = true;
-    bool prev_play = true;
-    bool prev_delete = true;
+    button_state_t initial_buttons = buttons_read();
+    bool prev_record = initial_buttons.record_pressed;
+    bool prev_play = initial_buttons.play_pressed;
+    bool prev_delete = initial_buttons.delete_pressed;
     uint32_t delete_press_start = 0;
     bool delete_triggered = false;
     
     while (1) {
-        bool btn_record = gpio_get_level(APP_BTN_RECORD_GPIO);
-        bool btn_play = gpio_get_level(APP_BTN_PLAY_GPIO);
-        bool btn_delete = gpio_get_level(APP_BTN_DELETE_GPIO);
+        button_state_t buttons = buttons_read();
         uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
         
         // Record: hold to record
-        if (btn_record == 0 && prev_record == 1) {
+        if (buttons.record_pressed && !prev_record) {
             start_recording();
-        } else if (btn_record == 1 && prev_record == 0) {
+        } else if (!buttons.record_pressed && prev_record) {
             stop_recording();
         }
         
         // Play: press to play random file
-        if (btn_play == 0 && prev_play == 1 && current_state == STATE_IDLE) {
+        if (buttons.play_pressed && !prev_play && current_state == STATE_IDLE) {
             start_playback();
         }
         
         // Delete: long press (3 seconds)
-        if (btn_delete == 0 && prev_delete == 1) {
+        if (buttons.delete_pressed && !prev_delete) {
             delete_press_start = now;
             delete_triggered = false;
             ESP_LOGI(TAG, "Hold DELETE for 3 seconds...");
-        } else if (btn_delete == 0 && !delete_triggered && current_state == STATE_IDLE) {
+        } else if (buttons.delete_pressed && !delete_triggered && current_state == STATE_IDLE) {
             if (now - delete_press_start >= APP_DELETE_HOLD_TIME_MS) {
                 delete_triggered = true;
                 storage_delete_all_wav();
             }
-        } else if (btn_delete == 1 && prev_delete == 0) {
+        } else if (!buttons.delete_pressed && prev_delete) {
             if (!delete_triggered) {
                 ESP_LOGI(TAG, "Delete cancelled");
             }
@@ -365,9 +362,9 @@ void app_main(void)
             }
         }
         
-        prev_record = btn_record;
-        prev_play = btn_play;
-        prev_delete = btn_delete;
+        prev_record = buttons.record_pressed;
+        prev_play = buttons.play_pressed;
+        prev_delete = buttons.delete_pressed;
         
         // Reset watchdog timer - main loop is alive and working
         esp_task_wdt_reset();
