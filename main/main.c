@@ -114,6 +114,7 @@ static void start_recording(void)
     ESP_LOGI(TAG, "Recording: %s", current_filepath);
     
     audio_hal_ctrl_codec(board_handle->audio_hal, AUDIO_HAL_CODEC_MODE_ENCODE, AUDIO_HAL_CTRL_START);
+    vTaskDelay(APP_RECORD_CODEC_SETTLE_DELAY_MS / portTICK_PERIOD_MS);
     
     audio_pipeline_cfg_t pipeline_cfg = DEFAULT_AUDIO_PIPELINE_CONFIG();
     pipeline = audio_pipeline_init(&pipeline_cfg);
@@ -176,6 +177,8 @@ static void start_recording(void)
 static void stop_recording(void)
 {
     if (current_state != STATE_RECORDING) return;
+
+    vTaskDelay(APP_RECORD_TAIL_MS / portTICK_PERIOD_MS);
     
     uint32_t recording_duration = (xTaskGetTickCount() * portTICK_PERIOD_MS) - recording_start_time;
     
@@ -267,6 +270,22 @@ static void start_playback(void)
     current_state = STATE_PLAYING;
 }
 
+static void warm_up_recording_path(void)
+{
+    ESP_LOGI(TAG, "Priming recording path...");
+    start_recording();
+    if (current_state != STATE_RECORDING) {
+        ESP_LOGW(TAG, "Recording path warm-up skipped");
+        return;
+    }
+
+    vTaskDelay(APP_STARTUP_RECORD_WARMUP_MS / portTICK_PERIOD_MS);
+    stop_recording();
+    remove(current_filepath);
+    current_filepath[0] = '\0';
+    ESP_LOGI(TAG, "Recording path primed");
+}
+
 void app_main(void)
 {
     esp_log_level_set("*", ESP_LOG_WARN);
@@ -305,10 +324,12 @@ void app_main(void)
     // Microphone gain: 0dB = default, 6dB = slightly louder, 12dB = safe maximum (good balance)
     // Higher values (15dB+) may cause noise/clipping
     es8388_set_mic_gain(MIC_GAIN_12DB);
-    // Boost output volume beyond standard API max (100): DACCONTROL24/25 control L1/R1/L2/R2 output levels
-    // 0x1E = 0dB (default), 0x21 = +3dB, 0x24 = +6dB. Using +3dB for safety.
-    es8388_write_reg(ES8388_DACCONTROL24, 0x21);  // +3dB on L1/R1 outputs
-    es8388_write_reg(ES8388_DACCONTROL25, 0x21);  // +3dB on L2/R2 outputs
+    // Boost output volume beyond standard API max (100): DACCONTROL24/25 control L1/R1/L2/R2 output levels.
+    // 0x1E = 0dB (default), 0x21 = +3dB, 0x24 = +6dB. We raise playback a bit for exhibition use.
+    es8388_write_reg(ES8388_DACCONTROL24, 0x24);  // +6dB on L1/R1 outputs
+    es8388_write_reg(ES8388_DACCONTROL25, 0x24);  // +6dB on L2/R2 outputs
+
+    warm_up_recording_path();
 
     storage_init_file_counter();
 
